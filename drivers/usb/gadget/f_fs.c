@@ -808,30 +808,53 @@ static void ffs_user_copy_worker(struct work_struct *work)
 {
 	struct ffs_io_data *io_data = container_of(work, struct ffs_io_data,
 						   work);
+	struct ffs_epfile *epfile = io_data->kiocb->ki_filp->private_data;
 	int ret = io_data->req->status ? io_data->req->status :
 					 io_data->req->actual;
 
+	/*
+	 * The process that submitted the read may have exited by now: its
+	 * kioctx is only torn down after exit_mmap(). Copying into an address
+	 * space that is already gone faults pages into freed page tables
+	 * ("BUG: Bad rss-counter state", "Bad page state" with a negative page
+	 * count after adbd exits). Only copy while the address space is alive,
+	 * and hold it for the copy.
+	 */
 	if (io_data->read && ret > 0) {
-		int i;
-		size_t pos = 0;
-		use_mm(io_data->mm);
-		for (i = 0; i < io_data->nr_segs; i++) {
-			if (unlikely(copy_to_user(io_data->iovec[i].iov_base,
-						 &io_data->buf[pos],
-						 io_data->iovec[i].iov_len))) {
-				ret = -EFAULT;
-				break;
+		if (atomic_inc_not_zero(&io_data->mm->mm_users)) {
+			int i;
+			size_t pos = 0;
+			use_mm(io_data->mm);
+			for (i = 0; i < io_data->nr_segs; i++) {
+				if (unlikely(copy_to_user(io_data->iovec[i].iov_base,
+							 &io_data->buf[pos],
+							 io_data->iovec[i].iov_len))) {
+					ret = -EFAULT;
+					break;
+				}
+				pos += io_data->iovec[i].iov_len;
 			}
-			pos += io_data->iovec[i].iov_len;
+			unuse_mm(io_data->mm);
+			mmput(io_data->mm);
+		} else {
+			ret = -EFAULT;
 		}
-		unuse_mm(io_data->mm);
 	}
+
+	/*
+	 * Detach io_data from the kiocb before completing it: aio_complete()
+	 * may free the kiocb, and ffs_aio_cancel() must not find io_data once
+	 * it is freed below.
+	 */
+	spin_lock_irq(&epfile->ffs->eps_lock);
+	io_data->kiocb->private = NULL;
+	spin_unlock_irq(&epfile->ffs->eps_lock);
 
 	aio_complete(io_data->kiocb, ret, ret);
 
 	usb_ep_free_request(io_data->ep, io_data->req);
 
-	io_data->kiocb->private = NULL;
+	mmdrop(io_data->mm);
 	if (io_data->read)
 		kfree(io_data->iovec);
 	kfree(io_data->buf);
@@ -1127,6 +1150,15 @@ static int ffs_aio_cancel(struct kiocb *kiocb, struct io_event *event)
 
 	spin_unlock_irq(&epfile->ffs->eps_lock);
 
+	/*
+	 * On this kernel kiocb_cancel() takes a reference on the kiocb for the
+	 * cancel function, which must drop it (as gadgetfs' ep_aio_cancel()
+	 * does). Without this every cancelled request leaked its kiocb and with
+	 * it the endpoint file, so ffs->opened never dropped to 0 after adbd
+	 * exited and the next adbd got -EBUSY opening ep0 until a reboot.
+	 */
+	aio_put_req(kiocb);
+
 	return value;
 }
 
@@ -1135,6 +1167,7 @@ static ssize_t ffs_epfile_aio_write(struct kiocb *kiocb,
 				    unsigned long nr_segs, loff_t loff)
 {
 	struct ffs_io_data *io_data;
+	ssize_t res;
 
 	ENTER();
 
@@ -1149,12 +1182,21 @@ static ssize_t ffs_epfile_aio_write(struct kiocb *kiocb,
 	io_data->nr_segs = nr_segs;
 	io_data->len = kiocb->ki_nbytes;
 	io_data->mm = current->mm;
+	/* Keep the mm_struct for the completion worker (dropped there) */
+	atomic_inc(&io_data->mm->mm_count);
 
 	kiocb->private = io_data;
 
 	kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
 
-	return ffs_epfile_io(kiocb->ki_filp, io_data);
+	res = ffs_epfile_io(kiocb->ki_filp, io_data);
+	if (res != -EIOCBQUEUED) {
+		/* Not queued: the completion worker won't run */
+		kiocb->private = NULL;
+		mmdrop(io_data->mm);
+		kfree(io_data);
+	}
+	return res;
 }
 
 static ssize_t ffs_epfile_aio_read(struct kiocb *kiocb,
@@ -1163,6 +1205,7 @@ static ssize_t ffs_epfile_aio_read(struct kiocb *kiocb,
 {
 	struct ffs_io_data *io_data;
 	struct iovec *iovec_copy;
+	ssize_t res;
 
 	ENTER();
 
@@ -1185,12 +1228,22 @@ static ssize_t ffs_epfile_aio_read(struct kiocb *kiocb,
 	io_data->nr_segs = nr_segs;
 	io_data->len = kiocb->ki_nbytes;
 	io_data->mm = current->mm;
+	/* Keep the mm_struct for the completion worker (dropped there) */
+	atomic_inc(&io_data->mm->mm_count);
 
 	kiocb->private = io_data;
 
 	kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
 
-	return ffs_epfile_io(kiocb->ki_filp, io_data);
+	res = ffs_epfile_io(kiocb->ki_filp, io_data);
+	if (res != -EIOCBQUEUED) {
+		/* Not queued: the completion worker won't run */
+		kiocb->private = NULL;
+		mmdrop(io_data->mm);
+		kfree(io_data);
+		kfree(iovec_copy);
+	}
+	return res;
 }
 
 static int

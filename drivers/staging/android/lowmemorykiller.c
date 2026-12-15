@@ -62,6 +62,17 @@ static int lowmem_minfree_size = 4;
 
 static unsigned long lowmem_deathpending_timeout;
 
+/*
+ * With swap (zram) nearly full, anonymous memory can't be reclaimed any more
+ * and only the page cache shrinks: the device thrashes while the page cache
+ * stays above every minfree level, so nothing is ever killed. Below
+ * swap_free_low_percent of free swap, kill processes from swap_full_adj up
+ * (cached apps by default), like lmkd's ro.lmk.swap_free_low_percentage.
+ * Killing them frees their swap. 0 disables it.
+ */
+static int lowmem_swap_free_low_percent = 10;
+static short lowmem_swap_full_adj = 900;
+
 #define lowmem_print(level, x...)			\
 	do {						\
 		if (lowmem_debug_level >= (level))	\
@@ -78,6 +89,7 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 	short min_score_adj = OOM_SCORE_ADJ_MAX + 1;
 	int minfree = 0;
 	int selected_tasksize = 0;
+	bool swap_full;
 	short selected_oom_score_adj;
 	int array_size = ARRAY_SIZE(lowmem_adj);
 	int other_free = global_page_state(NR_FREE_PAGES) - totalreserve_pages;
@@ -97,6 +109,13 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 			break;
 		}
 	}
+	swap_full = total_swap_pages > 0 &&
+		    get_nr_swap_pages() * 100 <
+		    total_swap_pages * lowmem_swap_free_low_percent;
+	if (swap_full && min_score_adj > lowmem_swap_full_adj)
+		min_score_adj = lowmem_swap_full_adj;
+	else
+		swap_full = false;
 	if (sc->nr_to_scan > 0)
 		lowmem_print(3, "lowmem_shrink %lu, %x, ofree %d %d, ma %hd\n",
 				sc->nr_to_scan, sc->gfp_mask, other_free,
@@ -178,6 +197,10 @@ static int lowmem_shrink(struct shrinker *s, struct shrink_control *sc)
 			     cache_size, cache_limit,
 			     min_score_adj,
 			     free);
+		if (swap_full)
+			lowmem_print(1, "   because swap is nearly full: %ldkB of %ldkB free\n",
+				     get_nr_swap_pages() * (long)(PAGE_SIZE / 1024),
+				     total_swap_pages * (long)(PAGE_SIZE / 1024));
 
 		lowmem_deathpending_timeout = jiffies + HZ;
 		set_tsk_thread_flag(selected, TIF_MEMDIE);
@@ -297,6 +320,10 @@ module_param_array_named(adj, lowmem_adj, short, &lowmem_adj_size,
 module_param_array_named(minfree, lowmem_minfree, uint, &lowmem_minfree_size,
 			 S_IRUGO | S_IWUSR);
 module_param_named(debug_level, lowmem_debug_level, uint, S_IRUGO | S_IWUSR);
+module_param_named(swap_free_low_percent, lowmem_swap_free_low_percent, int,
+		   S_IRUGO | S_IWUSR);
+module_param_named(swap_full_adj, lowmem_swap_full_adj, short,
+		   S_IRUGO | S_IWUSR);
 
 module_init(lowmem_init);
 module_exit(lowmem_exit);
